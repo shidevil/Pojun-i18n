@@ -704,6 +704,18 @@ describe("localized-release.yml", () => {
       assert.equal(up.with.path, opt("out"));
       assert.equal(up.with.name, "web-dist");
     });
+
+    test("builds the installer, refusing an unseeded catalog (--require-translations), and uploads it as the 'installer' artifact", () => {
+      const build = findStep(steps(), runIncludes("build-installer"), "build-installer");
+      assert.equal(
+        build.step.run.trim(),
+        "node i18n/tools/src/cli.mjs build-installer --install-sh install.sh --out dist-installer/install.sh --require-translations",
+      );
+      const uploads = steps().filter((s) => /^actions\/upload-artifact@/.test(s.uses ?? ""));
+      const up = uploads.find((s) => s.with?.name === "installer");
+      assert.ok(up, "an upload-artifact step named installer");
+      assert.equal(up.with.path, "dist-installer/install.sh");
+    });
   });
 
   describe("binaries", () => {
@@ -792,6 +804,17 @@ describe("localized-release.yml", () => {
 
   describe("release", () => {
     const notes = () => findStep(stepsOf(doc, "release"), runIncludes("CHANGELOG.md"), "release notes").step;
+
+    test("downloads the 'installer' artifact into dist/install.sh instead of copying the repository's", () => {
+      const steps = stepsOf(doc, "release");
+      assert.ok(
+        !steps.some((s) => /cp install\.sh dist\/install\.sh/.test(s.run ?? "")),
+        "no more copying install.sh straight from the repository",
+      );
+      const dl = steps.find((s) => /^actions\/download-artifact@/.test(s.uses ?? "") && s.with?.name === "installer");
+      assert.ok(dl, "a download-artifact step named installer");
+      assert.equal(dl.with.path, "dist");
+    });
 
     test("notes get the repository from github.repository through env; body_path is that file", () => {
       assert.equal(notes().env?.REPO, "${{ github.repository }}");
@@ -892,7 +915,7 @@ describe("i18n/README.md requires every setting that keeps a workflow token from
 
 describe("continue-on-error: only on the i18n-sync gate steps", () => {
   // The gate job records every gate's outcome for the PR; a failure anywhere else must stop its job.
-  const GATE_IDS = ["go-mod", "go-build", "go-vet", "go-test", "web-npm-ci", "web-tsc", "web-test", "i18n-test", "build-locales", "embedui-smoke", "probe"];
+  const GATE_IDS = ["go-mod", "go-build", "go-vet", "go-test", "web-npm-ci", "web-tsc", "web-test", "i18n-test", "build-locales", "installer-build", "installer-smoke", "embedui-smoke", "probe"];
   for (const name of NEW_WORKFLOWS) {
     test(`${name}: no job and no other step continues on error`, () => {
       const { doc } = load(name);
@@ -1401,6 +1424,10 @@ describe("i18n-sync.yml", () => {
       for (const k of ["lock", "collect", "applyPatches"]) assert.ok(tools(syncStep(k).step), k);
     });
 
+    test("Collect step passes --install-sh ../../install.sh", () => {
+      assert.match(syncStep("collect").step.run, /node src\/cli\.mjs collect --root \.\.\/\.\.\/web\/src --out "\$RUNNER_TEMP\/collect\.json" --install-sh \.\.\/\.\.\/install\.sh/);
+    });
+
     describe("preflight", () => {
       const pre = () => syncStep("preflight").step;
       const GOOD = {
@@ -1662,6 +1689,25 @@ exit "\${FAKE_NODE_CODE:-0}"
         const r = await runWithFakeNode(run(), { env: { FAKE_NODE_STDOUT: "files scanned: 216\n", FAKE_NODE_OUT_JSON: json(2), FAKE_NODE_CODE: "1" } });
         assert.notEqual(r.code, 0);
       });
+      // collect also runs with --install-sh, so collect.json carries install.sh's ~235 candidates too: they must not
+      // count, or a web scan that regressed to zero would pass on the installer's strings alone.
+      const mixed = (web, installer) =>
+        JSON.stringify({
+          candidates: [
+            ...Array.from({ length: web }, (_, i) => ({ key: `w${i}`, file: "app/page.tsx" })),
+            ...Array.from({ length: installer }, (_, i) => ({ key: `i${i}`, file: "install.sh" })),
+          ],
+          skipped: [],
+        });
+      test("0 web candidates but 235 from install.sh: fails", async () => {
+        const r = await runWithFakeNode(run(), { env: { FAKE_NODE_STDOUT: "files scanned: 216\n", FAKE_NODE_OUT_JSON: mixed(0, 235) } });
+        assert.notEqual(r.code, 0);
+        assert.match(r.stdout, /::error::collect found 216 file\(s\) and 0 candidate\(s\) under web\/src/);
+      });
+      test("2 web candidates and 235 from install.sh: passes", async () => {
+        const r = await runWithFakeNode(run(), { env: { FAKE_NODE_STDOUT: "files scanned: 216\n", FAKE_NODE_OUT_JSON: mixed(2, 235) } });
+        assert.equal(r.code, 0, r.stdout + r.stderr);
+      });
     });
 
     /**
@@ -1892,6 +1938,8 @@ exit "\${FAKE_NODE_CODE:-0}"
       ["web npm test", "web-test", (s) => s["working-directory"] === "web" && s.run === "npm test"],
       ["i18n tools npm test", "i18n-test", (s) => tools(s) && s.run === "npm ci && npm test"],
       ["build-locales zh,en,ja,ko", "build-locales", (s) => /build-locales/.test(s.run ?? "")],
+      ["installer build", "installer-build", (s) => /build-installer/.test(s.run ?? "")],
+      ["installer language smoke", "installer-smoke", (s) => /bash -n/.test(s.run ?? "")],
       ["embedded dist smoke (embedui)", "embedui-smoke", (s) => /TestWebuiEmbeddedDistSmoke/.test(s.run ?? "")],
       ["self-update probe (POJUN_UPDATE_REPO)", "probe", (s) => /probe-selfupdate\.sh/.test(s.run ?? "")],
     ];
@@ -1947,6 +1995,85 @@ exit "\${FAKE_NODE_CODE:-0}"
       assert.match(gate("embedui-smoke").step.run, /grep -q -- '--- PASS: TestWebuiEmbeddedDistSmoke'/);
     });
 
+    test("installer-build: builds the installer after build-locales and before embedui-smoke, continue-on-error, running build-installer", () => {
+      const { step, i } = gate("installer-build");
+      assert.ok(tools(step));
+      assert.equal(step["continue-on-error"], true);
+      assert.match(step.run, /node src\/cli\.mjs build-installer --install-sh \.\.\/\.\.\/install\.sh --out "\$RUNNER_TEMP\/installer\/install\.sh"/);
+      assert.ok(gate("build-locales").i < i);
+      assert.ok(i < gate("embedui-smoke").i);
+    });
+
+    test("installer-smoke: checks bash -n and --lang=<L> --help for all four languages", () => {
+      const { step, i } = gate("installer-smoke");
+      assert.equal(step["continue-on-error"], true);
+      assert.match(step.run, /bash -n "\$f"/);
+      assert.match(step.run, /for L in zh en ja ko; do bash -c '\. "\$1" "\$\{@:2\}"' INSTALLER "\$f" --lang=\$L --help/);
+      assert.ok(gate("installer-build").i < i);
+      assert.ok(i < gate("embedui-smoke").i);
+    });
+
+    test("installer-smoke: forces a fixed $0 for every invocation before diffing, so the check cannot fail on $0 alone", () => {
+      const { step } = gate("installer-smoke");
+      // The baseline call's $0 would otherwise be the literal "install.sh"; the packed call's $0 would otherwise be
+      // $f (an absolute temp path), since build-installer's chooser dispatch preserves the caller's own $0 through
+      // to the sourced copy. Both are instead sourced under `bash -c '. "$1" "${@:2}"' INSTALLER ...`, which fixes
+      // $0 to the same literal name for every invocation.
+      assert.match(step.run, /bash -c '\. "\$1" "\$\{@:2\}"' INSTALLER install\.sh --help > "\$RUNNER_TEMP\/help-plain\.txt"/);
+      assert.match(step.run, /for L in zh en ja ko; do bash -c '\. "\$1" "\$\{@:2\}"' INSTALLER "\$f" --lang=\$L --help > "\$RUNNER_TEMP\/help-\$L\.txt"; done/);
+      assert.match(step.run, /diff -q "\$RUNNER_TEMP\/help-plain\.txt" "\$RUNNER_TEMP\/help-zh\.txt"/);
+    });
+
+    // The step itself, run against a fake plain and packed installer whose help text per language comes from the
+    // environment: en and ko must have no Han, ja must have kana (kanji alone is normal Japanese, so Han proves
+    // nothing there), and a check that cannot read its input must fail the step, never read as "no match" (the old
+    // `if grep -qP` passed whenever grep itself errored, as GNU grep -P does under a non-UTF-8 locale).
+    describe("installer-smoke: the Han / kana check, run", () => {
+      const HELP = { en: "Usage: install.sh [options]", ja: "使い方: install.sh [オプション]", ko: "사용법: install.sh [옵션]" };
+      const FAKE_PACKED = `L=""; for a in "$@"; do case "$a" in --lang=*) L="\${a#--lang=}" ;; esac; done
+case "$L" in zh) echo "用法: install.sh [选项]" ;; en) echo "$FAKE_EN" ;; ja) echo "$FAKE_JA" ;; ko) echo "$FAKE_KO" ;; esac
+if [ "$L" = ko ] && [ -n "\${FAKE_KO_DIR:-}" ]; then rm -f "$RUNNER_TEMP/help-ko.txt"; mkdir "$RUNNER_TEMP/help-ko.txt"; fi
+`;
+      async function smoke(help, extraEnv = {}) {
+        const cwd = await tmp("pojun-wf-smoke-");
+        await writeFile(join(cwd, "install.sh"), 'echo "用法: install.sh [选项]"\n');
+        await mkdir(join(cwd, "installer"));
+        await writeFile(join(cwd, "installer", "install.sh"), FAKE_PACKED);
+        const env = { RUNNER_TEMP: cwd, FAKE_EN: help.en, FAKE_JA: help.ja, FAKE_KO: help.ko, ...extraEnv };
+        return runStep(gate("installer-smoke").step.run, cwd, env);
+      }
+
+      test("translated en/ja/ko help: passes", async () => {
+        const r = await smoke(HELP);
+        assert.equal(r.code, 0, r.stdout + r.stderr);
+      });
+      test("en help with Han left: fails", async () => {
+        const r = await smoke({ ...HELP, en: "Usage: 用法" });
+        assert.notEqual(r.code, 0);
+        assert.match(r.stdout, /::error::en help still has Han text/);
+      });
+      test("ko help with Han left: fails", async () => {
+        const r = await smoke({ ...HELP, ko: "사용법 用法" });
+        assert.notEqual(r.code, 0);
+        assert.match(r.stdout, /::error::ko help still has Han text/);
+      });
+      test("ja help with kanji but no kana (still the Chinese copy): fails", async () => {
+        const r = await smoke({ ...HELP, ja: "用法: install.sh [选项]" });
+        assert.notEqual(r.code, 0);
+        assert.match(r.stdout, /::error::ja help has no kana/);
+      });
+      test("a help file the check cannot read fails the step instead of passing it", async () => {
+        // FAKE_KO_DIR: the fake replaces ko's help file with a directory, which the check cannot read.
+        const r = await smoke(HELP, { FAKE_KO_DIR: "1" });
+        assert.notEqual(r.code, 0);
+      });
+      test("no Han check passes on a non-UTF-8 locale by mistake: LC_ALL=C still fails an en help with Han", async () => {
+        const r = await smoke({ ...HELP, en: "Usage: 用法" }, { LC_ALL: "C", LANG: "C" });
+        assert.notEqual(r.code, 0);
+        assert.match(r.stdout, /::error::en help still has Han text/);
+      });
+    });
+
     test("probe: run-unique PROBE and localized-release's probe knobs; never POJUN_UPDATE_REPO in its env", () => {
       const { step } = gate("probe");
       assert.equal(step.env.PROBE, "ci-probe/${{ github.run_id }}-${{ github.run_attempt }}");
@@ -1972,6 +2099,12 @@ exit "\${FAKE_NODE_CODE:-0}"
       // The JSON names, in the script's order, are the names this test knows (the PR shows them).
       const names = [...script.matchAll(/^([^|\n#][^|\n]*)\|OUTCOME_/gm)].map((m) => m[1]);
       assert.deepEqual(names, GATES.map((g) => g[0]));
+    });
+
+    test("Record the gate results step passes OUTCOME_INSTALLER_BUILD and OUTCOME_INSTALLER_SMOKE", () => {
+      const { step } = record();
+      assert.equal(step.env.OUTCOME_INSTALLER_BUILD, "${{ steps.installer-build.outcome }}");
+      assert.equal(step.env.OUTCOME_INSTALLER_SMOKE, "${{ steps.installer-smoke.outcome }}");
     });
 
     test("the bundle step validates the tag and checks out sync/upstream from the bundle", () => {
